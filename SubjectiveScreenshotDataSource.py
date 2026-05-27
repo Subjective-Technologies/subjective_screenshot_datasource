@@ -36,6 +36,13 @@ FILENAME_SAFE_RE = re.compile(r'[^A-Za-z0-9._ -]+')
 
 
 class SubjectiveScreenshotDataSource(SubjectiveDataSource):
+    # File inside the connection's tmp space that persists the previous
+    # frame's perceptual hash + consecutive-skip counter across pipeline
+    # iterations. The pipeline runs each tick in its own subprocess
+    # invocation of run(), so instance state would otherwise reset every
+    # tick and skip_when_similar would never trigger.
+    DELTA_STATE_FILENAME = ".delta_state.json"
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         conn = getattr(self, "_connection", {}) or {}
@@ -63,6 +70,27 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             else params.get("default_monochrome"),
             default=False,
         )
+        self.delta_mode = str(
+            conn.get("delta_mode")
+            if "delta_mode" in conn
+            else params.get("delta_mode", "off")
+        ).strip().lower() or "off"
+        try:
+            self.delta_threshold = int(
+                conn.get("delta_threshold")
+                if "delta_threshold" in conn
+                else params.get("delta_threshold", 8)
+            )
+        except (TypeError, ValueError):
+            self.delta_threshold = 8
+        try:
+            self.delta_max_consecutive_skips = int(
+                conn.get("delta_max_consecutive_skips")
+                if "delta_max_consecutive_skips" in conn
+                else params.get("delta_max_consecutive_skips", 20)
+            )
+        except (TypeError, ValueError):
+            self.delta_max_consecutive_skips = 20
 
     @classmethod
     def connection_schema(cls) -> dict:
@@ -95,6 +123,50 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 "description": "Convert captures to grayscale by default.",
                 "required": False,
                 "default": False,
+            },
+            "delta_mode": {
+                "type": "select",
+                "label": "Delta Mode",
+                "description": (
+                    "How to handle frames that look nearly identical to the previous capture. "
+                    "'off' = always emit the screenshot; "
+                    "'skip_when_similar' = if the perceptual-hash distance to the previous frame "
+                    "is below delta_threshold, emit a skipped record (no image written, downstream "
+                    "nodes see success=True, skipped=True, output_path='') so the VLM is not "
+                    "invoked on a near-duplicate."
+                ),
+                "required": False,
+                "default": "off",
+                "options": [
+                    {"value": "off",                "label": "Off — emit every frame"},
+                    {"value": "skip_when_similar", "label": "Skip when similar to previous frame"},
+                ],
+            },
+            "delta_threshold": {
+                "type": "int",
+                "label": "Delta Threshold (perceptual-hash bits)",
+                "description": (
+                    "Hamming distance below which a frame is considered a near-duplicate of the "
+                    "previous one. Range 0–64 (64-bit dHash). Typical values: 4 (strict, only "
+                    "pixel-identical), 8 (default — IDE cursor blink + scrollbar tolerated), "
+                    "16 (loose — minor scroll tolerated)."
+                ),
+                "required": False,
+                "default": 8,
+                "min": 0,
+                "max": 64,
+            },
+            "delta_max_consecutive_skips": {
+                "type": "int",
+                "label": "Delta — Max Consecutive Skips",
+                "description": (
+                    "Cap on how many near-duplicate frames may be skipped in a row before the "
+                    "datasource emits a frame anyway. Stops the pipeline from going silent for "
+                    "hours if the user genuinely leaves a static screen open."
+                ),
+                "required": False,
+                "default": 20,
+                "min": 1,
             },
         }
 
@@ -173,6 +245,8 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             "capture_height": {"type": "int", "label": "Capture Height"},
             "rect": {"type": "text", "label": "Rect"},
             "context_file_path": {"type": "text", "label": "Context File Path"},
+            "skipped": {"type": "bool", "label": "Skipped (near-duplicate)"},
+            "delta_distance": {"type": "int", "label": "Delta Distance (phash bits)"},
         }
 
     @classmethod
@@ -222,7 +296,61 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             image = self._capture_image(capture_bounds)
             if monochrome:
                 image = ImageOps.grayscale(image)
+
+            # Delta gate — skip near-duplicate frames before writing the
+            # image to disk and before publishing the result. We always run
+            # the dHash so the result has a meaningful delta_distance field
+            # for diagnostics, even when delta_mode is "off".
+            current_hash = self._dhash(image)
+            prev_state = self._load_delta_state()
+            prev_hash = prev_state.get("prev_hash") if isinstance(prev_state, dict) else None
+            distance = self._hamming_distance(prev_hash, current_hash)
+            consecutive_skips = int(prev_state.get("consecutive_skips", 0) or 0)
+            should_skip = False
+            if (
+                self.delta_mode == "skip_when_similar"
+                and prev_hash is not None
+                and distance is not None
+                and distance <= self.delta_threshold
+                and consecutive_skips < self.delta_max_consecutive_skips
+            ):
+                should_skip = True
+
+            if should_skip:
+                # Persist hash so subsequent ticks keep comparing against
+                # the same anchor frame (not against ourselves, which we
+                # didn't write).
+                self._save_delta_state({
+                    "prev_hash": prev_hash,
+                    "consecutive_skips": consecutive_skips + 1,
+                })
+                result.update(
+                    {
+                        "success": True,
+                        "status": "skipped",
+                        "message": f"Skipped near-duplicate (phash distance={distance} <= {self.delta_threshold})",
+                        "path": "",
+                        "output_path": "",
+                        "output_filename": "",
+                        "output_folder": "",
+                        "file_format": file_format,
+                        "compression": compression,
+                        "monochrome": monochrome,
+                        "monitor_number": monitor_number,
+                        "monitor_count": len(monitors),
+                        "capture_width": capture_bounds[2] - capture_bounds[0],
+                        "capture_height": capture_bounds[3] - capture_bounds[1],
+                        "rect": self._format_rect(rect),
+                        "context_file_path": "",
+                        "skipped": True,
+                        "delta_distance": distance,
+                    }
+                )
+                return result
+
+            # Frame is meaningfully different (or delta_mode is off) — write it.
             self._save_image(image, output_path, file_format, compression)
+            self._save_delta_state({"prev_hash": current_hash, "consecutive_skips": 0})
 
             context_file_path = self._write_terminal_context_reference(
                 screenshot_path=output_path,
@@ -249,6 +377,8 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                     "capture_height": capture_bounds[3] - capture_bounds[1],
                     "rect": self._format_rect(rect),
                     "context_file_path": context_file_path,
+                    "skipped": False,
+                    "delta_distance": distance if distance is not None else 0,
                 }
             )
             return result
@@ -258,6 +388,71 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             result["message"] = "Screenshot capture failed."
             result["error"] = str(exc)
             return result
+
+    # ------------------------------------------------------- delta-mode helpers
+
+    @staticmethod
+    def _dhash(image: "Image.Image", hash_size: int = 8) -> str:
+        """Difference-hash of an image — pure Pillow, no extra deps.
+
+        Returns a hex string of length `hash_size * hash_size // 4`. Resizes
+        to (hash_size+1) x hash_size grayscale and compares adjacent pixels
+        in each row. Robust against minor scrolling and cursor blink; flips
+        bits aggressively on real content changes.
+        """
+        grey = image.convert("L").resize((hash_size + 1, hash_size), Image.LANCZOS)
+        pixels = list(grey.getdata())
+        bits = []
+        for row in range(hash_size):
+            row_start = row * (hash_size + 1)
+            for col in range(hash_size):
+                left = pixels[row_start + col]
+                right = pixels[row_start + col + 1]
+                bits.append(1 if left > right else 0)
+        # Pack bits into hex.
+        value = 0
+        for bit in bits:
+            value = (value << 1) | bit
+        hex_len = (hash_size * hash_size) // 4
+        return f"{value:0{hex_len}x}"
+
+    @staticmethod
+    def _hamming_distance(a: str | None, b: str | None) -> int | None:
+        if not a or not b or len(a) != len(b):
+            return None
+        try:
+            return bin(int(a, 16) ^ int(b, 16)).count("1")
+        except ValueError:
+            return None
+
+    def _delta_state_path(self) -> Path:
+        # Per-connection scratch dir, isolated from other connections by the
+        # framework. Falls back to the datasource scratch_dir if the
+        # connection tmp dir isn't available.
+        try:
+            tmp_dir = self.get_connection_temp_dir()
+        except Exception:
+            tmp_dir = None
+        base = tmp_dir or getattr(self, "scratch_dir", None) or os.getcwd()
+        return Path(base) / self.DELTA_STATE_FILENAME
+
+    def _load_delta_state(self) -> dict:
+        path = self._delta_state_path()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_delta_state(self, state: dict) -> None:
+        path = self._delta_state_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+        except Exception as exc:
+            BBLogger.log(f"Delta state save failed: {exc}")
 
     def _enumerate_monitors_fallback(self) -> list[dict[str, Any]]:
         """Approximate display bounds on macOS / Linux (single combined area)."""
