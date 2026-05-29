@@ -301,6 +301,26 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             # image to disk and before publishing the result. We always run
             # the dHash so the result has a meaningful delta_distance field
             # for diagnostics, even when delta_mode is "off".
+            # The pipe wires delta_* via the per-request `inputs` block, so
+            # resolve from the request first and fall back to the connection
+            # defaults captured at __init__.
+            req_delta_mode = self._resolve_request_value(request, "delta_mode")
+            delta_mode = (
+                str(req_delta_mode).strip().lower() if req_delta_mode is not None else self.delta_mode
+            ) or "off"
+            try:
+                req_threshold = self._resolve_request_value(request, "delta_threshold")
+                delta_threshold = int(req_threshold) if req_threshold is not None else self.delta_threshold
+            except (TypeError, ValueError):
+                delta_threshold = self.delta_threshold
+            try:
+                req_max_skips = self._resolve_request_value(request, "delta_max_consecutive_skips")
+                delta_max_consecutive_skips = (
+                    int(req_max_skips) if req_max_skips is not None else self.delta_max_consecutive_skips
+                )
+            except (TypeError, ValueError):
+                delta_max_consecutive_skips = self.delta_max_consecutive_skips
+
             current_hash = self._dhash(image)
             prev_state = self._load_delta_state()
             prev_hash = prev_state.get("prev_hash") if isinstance(prev_state, dict) else None
@@ -308,11 +328,11 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             consecutive_skips = int(prev_state.get("consecutive_skips", 0) or 0)
             should_skip = False
             if (
-                self.delta_mode == "skip_when_similar"
+                delta_mode == "skip_when_similar"
                 and prev_hash is not None
                 and distance is not None
-                and distance <= self.delta_threshold
-                and consecutive_skips < self.delta_max_consecutive_skips
+                and distance <= delta_threshold
+                and consecutive_skips < delta_max_consecutive_skips
             ):
                 should_skip = True
 
@@ -328,7 +348,7 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                     {
                         "success": True,
                         "status": "skipped",
-                        "message": f"Skipped near-duplicate (phash distance={distance} <= {self.delta_threshold})",
+                        "message": f"Skipped near-duplicate (phash distance={distance} <= {delta_threshold})",
                         "path": "",
                         "output_path": "",
                         "output_filename": "",
@@ -676,7 +696,8 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
         output_filename: Any,
         file_format: str,
     ) -> Path:
-        default_stem = datetime.now().strftime("%Y_%m_%d_%H_%M_%S") + "-screenshot"
+        now = datetime.now()
+        default_stem = now.strftime("%Y_%m_%d_%H_%M_%S") + f"_{now.microsecond // 1000:03d}-screenshot"
         extension = FORMAT_EXTENSION[file_format]
         raw_filename = str(output_filename or "").strip()
         if not raw_filename:

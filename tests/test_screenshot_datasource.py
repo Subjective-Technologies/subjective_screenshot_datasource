@@ -85,6 +85,8 @@ class ScreenshotDatasourceTests(unittest.TestCase):
             @staticmethod
             def now():
                 class FrozenNow:
+                    microsecond = 123000
+
                     @staticmethod
                     def strftime(value):
                         if value == "%Y_%m_%d_%H_%M_%S":
@@ -99,7 +101,7 @@ class ScreenshotDatasourceTests(unittest.TestCase):
                 output_filename="",
                 file_format="png",
             )
-        self.assertEqual(output_path.name, f"{frozen}-screenshot.png")
+        self.assertEqual(output_path.name, f"{frozen}_123-screenshot.png")
 
     def test_write_terminal_context_reference_creates_json(self):
         screenshot_path = self.tmp_path / "image.png"
