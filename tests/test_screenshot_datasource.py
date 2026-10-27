@@ -42,6 +42,19 @@ config_package.BBConfig = config_module
 sys.modules.setdefault("brainboost_configuration_package", config_package)
 sys.modules.setdefault("brainboost_configuration_package.BBConfig", config_module)
 
+abstract_package = types.ModuleType("subjective_abstract_data_source_package")
+
+
+class StubSubjectiveDataSource:
+    def __init__(self, **kwargs):
+        self.params = kwargs.get("params", {})
+        self._connection = kwargs.get("connection", {}) or {}
+        self._config = kwargs.get("config", {}) or {}
+
+
+abstract_package.SubjectiveDataSource = StubSubjectiveDataSource
+sys.modules.setdefault("subjective_abstract_data_source_package", abstract_package)
+
 from SubjectiveScreenshotDataSource import SubjectiveScreenshotDataSource
 
 
@@ -181,6 +194,31 @@ class ScreenshotDatasourceTests(unittest.TestCase):
         self.assertEqual(result["capture_width"], 1920)
         self.assertTrue(result["compression"])
         self.assertTrue(target_path.exists())
+
+    def test_run_incremental_capture_uses_previous_frame_as_buffer(self):
+        fake_monitors = [{"left": 0, "top": 0, "right": 10, "bottom": 10}]
+        first_frame = Image.new("RGB", (10, 10), color=(0, 0, 0))
+        second_frame = Image.new("RGB", (10, 10), color=(255, 0, 0))
+
+        with mock.patch.object(self.datasource, "_enumerate_monitors", return_value=fake_monitors):
+            with mock.patch(
+                "SubjectiveScreenshotDataSource.ImageGrab.grab",
+                side_effect=[first_frame, second_frame],
+            ):
+                with mock.patch.object(self.datasource, "_resolve_output_folder", lambda request: self.tmp_path):
+                    first = self.datasource.run({"output_filename": "first.png", "incremental": True})
+                    second = self.datasource.run({"output_filename": "second.png", "incremental": True})
+
+        self.assertTrue(first["success"])
+        self.assertTrue(second["success"])
+        self.assertEqual(first["incremental"], True)
+        self.assertEqual(second["incremental"], True)
+        self.assertTrue(Path(second["output_path"]).exists())
+        self.assertEqual(self.datasource._last_screenshot.size, (10, 10))
+
+        saved = Image.open(second["output_path"])
+        diff_pixels = list(saved.getdata())
+        self.assertTrue(any(pixel != (0, 0, 0) for pixel in diff_pixels))
 
 
 if __name__ == "__main__":

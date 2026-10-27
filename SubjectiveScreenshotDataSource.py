@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageGrab, ImageOps, features
+from PIL import Image, ImageChops, ImageGrab, ImageOps, features
 
 from subjective_abstract_data_source_package import SubjectiveDataSource
 from brainboost_data_source_logger_package.BBLogger import BBLogger
@@ -70,6 +70,12 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             else params.get("default_monochrome"),
             default=False,
         )
+        self.default_incremental = self._coerce_bool(
+            conn.get("default_incremental")
+            if "default_incremental" in conn
+            else params.get("default_incremental"),
+            default=False,
+        )
         self.delta_mode = str(
             conn.get("delta_mode")
             if "delta_mode" in conn
@@ -91,6 +97,7 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             )
         except (TypeError, ValueError):
             self.delta_max_consecutive_skips = 20
+        self._last_screenshot: Image.Image | None = None
 
     @classmethod
     def connection_schema(cls) -> dict:
@@ -124,6 +131,13 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 "required": False,
                 "default": False,
             },
+            "default_incremental": {
+                "type": "bool",
+                "label": "Default Incremental",
+                "description": "Compare each new capture against the previous captured frame and save the difference by default.",
+                "required": False,
+                "default": False,
+            },
             "delta_mode": {
                 "type": "select",
                 "label": "Delta Mode",
@@ -138,7 +152,7 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 "required": False,
                 "default": "off",
                 "options": [
-                    {"value": "off",                "label": "Off — emit every frame"},
+                    {"value": "off", "label": "Off — emit every frame"},
                     {"value": "skip_when_similar", "label": "Skip when similar to previous frame"},
                 ],
             },
@@ -209,6 +223,13 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 "required": False,
                 "default": False,
             },
+            "incremental": {
+                "type": "bool",
+                "label": "Incremental",
+                "description": "Store the last full frame and save the absolute difference from the previous capture. The first capture is saved as-is.",
+                "required": False,
+                "default": False,
+            },
             "rect": {
                 "type": "text",
                 "label": "Rect",
@@ -239,6 +260,7 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             "file_format": {"type": "text", "label": "File Format"},
             "compression": {"type": "bool", "label": "Compression"},
             "monochrome": {"type": "bool", "label": "Monochrome"},
+            "incremental": {"type": "bool", "label": "Incremental"},
             "monitor_number": {"type": "int", "label": "Monitor Number"},
             "monitor_count": {"type": "int", "label": "Monitor Count"},
             "capture_width": {"type": "int", "label": "Capture Width"},
@@ -285,6 +307,10 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 self._resolve_request_value(request, "monochrome", "monocrome", "grayscale"),
                 default=self.default_monochrome,
             )
+            incremental = self._coerce_bool(
+                self._resolve_request_value(request, "incremental", "incremental_capture"),
+                default=self.default_incremental,
+            )
             monitor_number = self._resolve_monitor_number(request)
             rect = self._resolve_rect(
                 self._resolve_request_value(request, "rect", "crop_rect", "capture_rect")
@@ -301,9 +327,6 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             # image to disk and before publishing the result. We always run
             # the dHash so the result has a meaningful delta_distance field
             # for diagnostics, even when delta_mode is "off".
-            # The pipe wires delta_* via the per-request `inputs` block, so
-            # resolve from the request first and fall back to the connection
-            # defaults captured at __init__.
             req_delta_mode = self._resolve_request_value(request, "delta_mode")
             delta_mode = (
                 str(req_delta_mode).strip().lower() if req_delta_mode is not None else self.delta_mode
@@ -337,9 +360,6 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 should_skip = True
 
             if should_skip:
-                # Persist hash so subsequent ticks keep comparing against
-                # the same anchor frame (not against ourselves, which we
-                # didn't write).
                 self._save_delta_state({
                     "prev_hash": prev_hash,
                     "consecutive_skips": consecutive_skips + 1,
@@ -356,6 +376,7 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                         "file_format": file_format,
                         "compression": compression,
                         "monochrome": monochrome,
+                        "incremental": incremental,
                         "monitor_number": monitor_number,
                         "monitor_count": len(monitors),
                         "capture_width": capture_bounds[2] - capture_bounds[0],
@@ -368,7 +389,9 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 )
                 return result
 
-            # Frame is meaningfully different (or delta_mode is off) — write it.
+            if incremental:
+                image = self._apply_incremental_capture(image)
+
             self._save_image(image, output_path, file_format, compression)
             self._save_delta_state({"prev_hash": current_hash, "consecutive_skips": 0})
 
@@ -391,6 +414,7 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                     "file_format": file_format,
                     "compression": compression,
                     "monochrome": monochrome,
+                    "incremental": incremental,
                     "monitor_number": monitor_number,
                     "monitor_count": len(monitors),
                     "capture_width": capture_bounds[2] - capture_bounds[0],
@@ -600,6 +624,20 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
         if image is None:
             raise RuntimeError("ImageGrab did not return an image.")
         return image
+
+    def _apply_incremental_capture(self, image: Image.Image) -> Image.Image:
+        previous = self._last_screenshot
+        current = image.copy()
+
+        if previous is not None:
+            if previous.size != current.size:
+                previous = previous.resize(current.size)
+            diff = ImageChops.difference(current.convert("RGB"), previous.convert("RGB"))
+            self._last_screenshot = current
+            return diff
+
+        self._last_screenshot = current
+        return current
 
     def _save_image(
         self,
@@ -840,6 +878,7 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             "file_format": "",
             "compression": False,
             "monochrome": False,
+            "incremental": False,
             "monitor_number": 0,
             "monitor_count": 0,
             "capture_width": 0,
