@@ -2,6 +2,8 @@ import ctypes
 import json
 import os
 import re
+import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,14 @@ FORMAT_EXTENSION = {
 BOOLEAN_TRUE = {"true", "1", "yes", "on"}
 BOOLEAN_FALSE = {"false", "0", "no", "off"}
 FILENAME_SAFE_RE = re.compile(r'[^A-Za-z0-9._ -]+')
+# One monitor line of `xrandr --listmonitors`, e.g.
+#   " 0: +*HDMI-1-0 2560/697x1440/392+674+1080  HDMI-1-0"
+# The "*" marks the primary monitor; offsets are in X root-window space,
+# which is the same space ImageGrab(all_screens=True) uses for its bbox.
+XRANDR_MONITOR_RE = re.compile(
+    r'^\s*\d+:\s+\+?(?P<primary>\*?)(?P<name>\S+)\s+'
+    r'(?P<w>\d+)/\d+x(?P<h>\d+)/\d+\+(?P<x>-?\d+)\+(?P<y>-?\d+)'
+)
 
 
 class SubjectiveScreenshotDataSource(SubjectiveDataSource):
@@ -238,9 +248,22 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 "placeholder": "100,50,1280,720",
             },
             "monitor_number": {
-                "type": "int",
+                "type": "text",
                 "label": "Monitor Number",
-                "description": "Optional 1-based monitor number. Leave blank to capture all monitors.",
+                "description": (
+                    "Optional 1-based monitor number, or 'primary' for the primary display. "
+                    "Leave blank to capture all monitors."
+                ),
+                "required": False,
+                "placeholder": "primary",
+            },
+            "max_width": {
+                "type": "int",
+                "label": "Max Width",
+                "description": (
+                    "Optional. Downscale the capture (keeping its aspect ratio) when it is wider "
+                    "than this many pixels. Bounds the cost of the vision model downstream."
+                ),
                 "required": False,
                 "min": 1,
             },
@@ -311,15 +334,16 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
                 self._resolve_request_value(request, "incremental", "incremental_capture"),
                 default=self.default_incremental,
             )
-            monitor_number = self._resolve_monitor_number(request)
             rect = self._resolve_rect(
                 self._resolve_request_value(request, "rect", "crop_rect", "capture_rect")
             )
 
             monitors = self._enumerate_monitors()
+            monitor_number = self._resolve_monitor_number(request, monitors)
             base_bounds = self._select_base_bounds(monitors, monitor_number)
             capture_bounds = self._resolve_capture_bounds(base_bounds, rect)
             image = self._capture_image(capture_bounds)
+            image = self._limit_width(image, self._resolve_max_width(request))
             if monochrome:
                 image = ImageOps.grayscale(image)
 
@@ -531,9 +555,54 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             "width": 1920, "height": 1080, "primary": True, "device": "Primary Monitor",
         }]
 
+    def _enumerate_monitors_xrandr(self) -> list[dict[str, Any]]:
+        """Per-monitor geometry on Linux/X11 via `xrandr --listmonitors`.
+
+        Without this, POSIX hosts only ever saw one combined area, so neither
+        monitor_number nor 'primary' could pick a single display. Returns []
+        when xrandr is unavailable (macOS, Wayland-only, headless) so the
+        caller can fall back to the combined-area estimate.
+        """
+        if not os.environ.get("DISPLAY") or not shutil.which("xrandr"):
+            return []
+        try:
+            proc = subprocess.run(
+                ["xrandr", "--listmonitors"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if proc.returncode != 0:
+            return []
+        return self._parse_xrandr_monitors(proc.stdout)
+
+    @staticmethod
+    def _parse_xrandr_monitors(text: str) -> list[dict[str, Any]]:
+        monitors: list[dict[str, Any]] = []
+        for line in (text or "").splitlines():
+            match = XRANDR_MONITOR_RE.match(line)
+            if not match:
+                continue
+            width, height = int(match["w"]), int(match["h"])
+            left, top = int(match["x"]), int(match["y"])
+            monitors.append({
+                "left": left,
+                "top": top,
+                "right": left + width,
+                "bottom": top + height,
+                "width": width,
+                "height": height,
+                "primary": bool(match["primary"]),
+                "device": match["name"],
+            })
+        return monitors
+
     def _enumerate_monitors(self) -> list[dict[str, Any]]:
         if os.name != "nt":
-            return self._enumerate_monitors_fallback()
+            return self._enumerate_monitors_xrandr() or self._enumerate_monitors_fallback()
 
         from ctypes import wintypes
 
@@ -754,14 +823,41 @@ class SubjectiveScreenshotDataSource(SubjectiveDataSource):
             return self._normalize_format(filename_extension)
         return self.default_format
 
-    def _resolve_monitor_number(self, request: dict[str, Any]) -> int:
+    def _resolve_monitor_number(
+        self,
+        request: dict[str, Any],
+        monitors: list[dict[str, Any]] | None = None,
+    ) -> int:
         raw_value = self._resolve_request_value(request, "monitor_number", "monitor", "monitor_index")
         if raw_value in (None, ""):
             return 0
+        if str(raw_value).strip().lower() == "primary":
+            # 1-based index of the primary display; first monitor if none is
+            # flagged; 0 (all monitors) only when nothing was enumerated.
+            for index, monitor in enumerate(monitors or [], start=1):
+                if monitor.get("primary"):
+                    return index
+            return 1 if monitors else 0
         monitor_number = int(raw_value)
         if monitor_number < 1:
             raise ValueError("monitor_number must be greater than or equal to 1.")
         return monitor_number
+
+    def _resolve_max_width(self, request: dict[str, Any]) -> int | None:
+        raw_value = self._resolve_request_value(request, "max_width")
+        if raw_value in (None, ""):
+            return None
+        max_width = int(raw_value)
+        if max_width < 1:
+            raise ValueError("max_width must be greater than or equal to 1.")
+        return max_width
+
+    @staticmethod
+    def _limit_width(image: Image.Image, max_width: int | None) -> Image.Image:
+        if not max_width or image.width <= max_width:
+            return image
+        height = max(1, round(image.height * max_width / image.width))
+        return image.resize((max_width, height), Image.LANCZOS)
 
     def _resolve_rect(self, value: Any) -> tuple[int, int, int, int] | None:
         if value in (None, ""):

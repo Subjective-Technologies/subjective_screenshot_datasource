@@ -144,7 +144,8 @@ class ScreenshotDatasourceTests(unittest.TestCase):
         self.assertEqual(monitors[0]["bottom"], 1440)
 
     def test_enumerate_monitors_on_posix_uses_fallback_not_win32(self):
-        with mock.patch("os.name", "posix"):
+        with mock.patch("os.name", "posix"), \
+                mock.patch.object(self.datasource, "_enumerate_monitors_xrandr", return_value=[]):
             with mock.patch.object(
                 self.datasource,
                 "_enumerate_monitors_fallback",
@@ -219,6 +220,59 @@ class ScreenshotDatasourceTests(unittest.TestCase):
         saved = Image.open(second["output_path"])
         diff_pixels = list(saved.getdata())
         self.assertTrue(any(pixel != (0, 0, 0) for pixel in diff_pixels))
+
+
+    XRANDR_OUTPUT = (
+        "Monitors: 2\n"
+        " 0: +*HDMI-1-0 2560/697x1440/392+674+1080  HDMI-1-0\n"
+        " 1: +eDP-1 1920/344x1080/194+0+0  eDP-1\n"
+    )
+
+    def test_parse_xrandr_monitors_reads_geometry_and_primary(self):
+        monitors = SubjectiveScreenshotDataSource._parse_xrandr_monitors(self.XRANDR_OUTPUT)
+        self.assertEqual(len(monitors), 2)
+        self.assertEqual(
+            (monitors[0]["left"], monitors[0]["top"], monitors[0]["right"], monitors[0]["bottom"]),
+            (674, 1080, 3234, 2520),
+        )
+        self.assertTrue(monitors[0]["primary"])
+        self.assertEqual(monitors[1]["device"], "eDP-1")
+        self.assertFalse(monitors[1]["primary"])
+
+    def test_enumerate_monitors_on_posix_prefers_xrandr(self):
+        parsed = SubjectiveScreenshotDataSource._parse_xrandr_monitors(self.XRANDR_OUTPUT)
+        with mock.patch("os.name", "posix"), \
+                mock.patch.object(self.datasource, "_enumerate_monitors_xrandr", return_value=parsed), \
+                mock.patch.object(self.datasource, "_enumerate_monitors_fallback") as fallback:
+            monitors = self.datasource._enumerate_monitors()
+        fallback.assert_not_called()
+        self.assertEqual(len(monitors), 2)
+
+    def test_resolve_monitor_number_primary(self):
+        monitors = SubjectiveScreenshotDataSource._parse_xrandr_monitors(self.XRANDR_OUTPUT)
+        self.assertEqual(self.datasource._resolve_monitor_number({"monitor_number": "primary"}, monitors), 1)
+        self.assertEqual(
+            self.datasource._resolve_monitor_number({"monitor_number": "primary"}, list(reversed(monitors))), 2
+        )
+        no_primary = [dict(m, primary=False) for m in monitors]
+        self.assertEqual(self.datasource._resolve_monitor_number({"monitor_number": "primary"}, no_primary), 1)
+        self.assertEqual(self.datasource._resolve_monitor_number({}, monitors), 0)
+
+    def test_run_primary_monitor_grabs_its_bounds_and_limits_width(self):
+        monitors = SubjectiveScreenshotDataSource._parse_xrandr_monitors(self.XRANDR_OUTPUT)
+        with mock.patch.object(self.datasource, "_enumerate_monitors", return_value=monitors), \
+                mock.patch(
+                    "SubjectiveScreenshotDataSource.ImageGrab.grab",
+                    return_value=Image.new("RGB", (2560, 1440), color="white"),
+                ) as grab, \
+                mock.patch.object(self.datasource, "_resolve_output_folder", lambda request: self.tmp_path):
+            result = self.datasource.run(
+                {"output_filename": "primary.png", "monitor_number": "primary", "max_width": 1280}
+            )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(grab.call_args.kwargs["bbox"], (674, 1080, 3234, 2520))
+        with Image.open(self.tmp_path / "primary.png") as saved:
+            self.assertEqual(saved.size, (1280, 720))
 
 
 if __name__ == "__main__":

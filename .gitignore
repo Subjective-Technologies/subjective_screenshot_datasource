@@ -13,3 +13,4 @@ venv/
 Thumbs.db
 nul
 =*
+.delta_state.json
